@@ -95,7 +95,11 @@ jobs:
                     output: "Error: Received tool input did not match expected schema\n Please fix your mistakes." } },
                   { type: "tool_call", tool_call: { name: "web_search", output: "Error: [timeout] tool call failed: no response" } },
                   { type: "tool_call", tool_call: { name: "bash_tool",
-                    output: "Error: Interrupted by a user message. Cancellation was requested; external effects may already have occurred. Do not repeat this operation automatically.\n Please fix your mistakes." } }
+                    output: "Error: Interrupted by a user message. Cancellation was requested; external effects may already have occurred. Do not repeat this operation automatically.\n Please fix your mistakes." } },
+                  { type: "tool_call", tool_call: { name: "web_search",
+                    output: "Error: Tool \"web_search\" not found. Did you mean \"web_search_tool\"? Handoff tool names must match exactly.\n Please fix your mistakes." } },
+                  { type: "tool_call", tool_call: { name: "execute_code",
+                    output: "Error: Tool execute_code input failed schema validation. Missing required fields: code.\n Please fix your mistakes." } }
                 ],
                 createdAt: ISODate("3025-01-15T21:31:09.989Z") }
             ]);
@@ -105,7 +109,10 @@ jobs:
                 { type: "tool_call", tool_call: { name: "web_search", output: "" } },
                 { type: "tool_call", tool_call: { name: "web_search", output: "=== Web Results, Turn 0 ===" } },
                 { type: "tool_call", tool_call: { id: "srvtoolu_01", name: "web_search" } },
-                { type: "tool_call", tool_call: { name: "bash_tool", output: "ok" } }
+                { type: "tool_call", tool_call: { name: "bash_tool", output: "ok" } },
+                { type: "tool_call", tool_call: { name: "bash", output: "Error: Tool bash not found\n Please fix your mistakes." } },
+                { type: "tool_call", tool_call: { name: "read_file",
+                  output: "Error: Tool 'read_file' not found. Available tools: bash_tool\n Please fix your mistakes." } }
               ],
               updatedAt: ISODate("3025-01-15T21:31:09.989Z")
             });
@@ -247,15 +254,38 @@ jobs:
 
       # Failed tool calls, in the forms LibreChat and MCP servers report them. An
       # output that merely mentions an error is not a failure, and neither is a
-      # call the user interrupted by sending a message.
+      # call the user interrupted by sending a message, nor a call to a tool the
+      # model was not given (counted as unknown, below). Arguments that fail the
+      # schema are a failure.
       - name: probe for tool error metrics
         run: |
-          grep '^librechat_tool_call_errors_total 4.0' metrics
+          grep '^librechat_tool_call_errors_total 5.0' metrics
           grep '^librechat_tool_call_errors_per_tool_total{tool_name="web_search"} 2.0' metrics
           grep '^librechat_tool_call_errors_per_tool_total{tool_name="fetch_mcp_mcp-uos"} 1.0' metrics
+          grep '^librechat_tool_call_errors_per_tool_total{tool_name="execute_code"} 1.0' metrics
+          grep '^librechat_tool_call_errors_5m 0.0' metrics
           grep '^librechat_tool_success_rate_per_tool{tool_name="bash_tool"} 100.0' metrics
           if grep -q 'librechat_tool_call_errors_per_tool_total{tool_name="bash_tool"}' metrics; then
             echo "a call interrupted by a user message is not a failure"; exit 1
+          fi
+          if grep -Eq 'librechat_tool_call_errors_per_tool_total\{tool_name="(bash|read_file)"\}' metrics; then
+            echo "a call to a tool the model was not given is not a failure"; exit 1
+          fi
+
+      # Calls to a tool the model was not given, in the three forms LibreChat and
+      # its agents package report them. The success rate leaves them out: a tool
+      # that only ever appears as an unknown name has none.
+      - name: probe for unknown tool metrics
+        run: |
+          grep '^librechat_tool_call_unknown_tools_total 3.0' metrics
+          unknown() { grep '^librechat_tool_call_unknown_tools_per_model_total{' metrics | grep "model=\"$1\"" | grep "tool_name=\"$2\"" | grep " $3$"; }
+          unknown local-llm bash 1.0
+          unknown local-llm read_file 1.0
+          unknown gemini-flash web_search 1.0
+          grep '^librechat_tool_call_unknown_tools_5m 2.0' metrics
+          grep '^librechat_tool_success_rate_per_tool{tool_name="web_search"} 71.42857142857143' metrics
+          if grep -q '^librechat_tool_success_rate_per_tool{tool_name="bash"}' metrics; then
+            echo "a tool that was never available has no success rate"; exit 1
           fi
 
       # LibreChat's web search stores an empty output when the search returned no
