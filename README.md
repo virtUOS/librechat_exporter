@@ -18,7 +18,7 @@ The script connects to the MongoDB database used by LibreChat, aggregates releva
   - **Error tracking per model** (requests rejected before generation and failures during generation)
   - **Active users and conversations**
   - **Chat rating metrics** (thumbs up/down, feedback tags, model performance)
-  - **Tool usage metrics** (tool calls, success rates, per-model/endpoint breakdown, calls and failures per MCP server, empty outputs such as web searches that found nothing)
+  - **Tool usage metrics** (tool calls, success rates, per-model/endpoint breakdown, calls and failures per MCP server, empty outputs such as web searches that found nothing, calls to tools the model was not given)
   - **Real-time activity monitoring** (5-minute windows)
   - **Usage per model over rolling windows** (e.g. 1d/7d/30d): unique users, answers, stopped answers, tokens of chat and background requests, prompt-cache tokens and credits charged, optionally split into local and external models
   - **Balance metrics**: users who ran out of credits or are close to it, and requests rejected before generation by reason
@@ -447,7 +447,16 @@ librechat_tool_call_errors_total 12.0
 librechat_tool_call_errors_per_tool_total{tool_name="web_search"} 10.0
 librechat_tool_call_errors_per_tool_total{tool_name="code_interpreter"} 2.0
 
-# HELP librechat_tool_success_rate_per_tool Success rate percentage per tool (0-100)
+# HELP librechat_tool_call_unknown_tools_total Number of calls to a tool the model was not given
+# TYPE librechat_tool_call_unknown_tools_total counter
+librechat_tool_call_unknown_tools_total 4.0
+
+# HELP librechat_tool_call_unknown_tools_per_model_total Number of calls to a tool the model was not given, per model and tool name
+# TYPE librechat_tool_call_unknown_tools_per_model_total counter
+librechat_tool_call_unknown_tools_per_model_total{model="local-llm",tool_name="bash"} 3.0
+librechat_tool_call_unknown_tools_per_model_total{model="gpt-4",tool_name="web_search"} 1.0
+
+# HELP librechat_tool_success_rate_per_tool Success rate percentage per tool (0-100), over the calls where the model had the tool
 # TYPE librechat_tool_success_rate_per_tool gauge
 librechat_tool_success_rate_per_tool{tool_name="web_search"} 94.8
 librechat_tool_success_rate_per_tool{tool_name="file_search"} 100.0
@@ -465,6 +474,10 @@ librechat_tool_calls_per_tool_5m{tool_name="file_search"} 2.0
 # HELP librechat_tool_call_errors_5m Number of failed tool calls in the last 5 minutes
 # TYPE librechat_tool_call_errors_5m gauge
 librechat_tool_call_errors_5m 0.0
+
+# HELP librechat_tool_call_unknown_tools_5m Number of calls to a tool the model was not given in the last 5 minutes
+# TYPE librechat_tool_call_unknown_tools_5m gauge
+librechat_tool_call_unknown_tools_5m 1.0
 
 # HELP librechat_tool_call_empty_outputs_per_tool_5m Number of tool calls per tool with an empty output in the last 5 minutes
 # TYPE librechat_tool_call_empty_outputs_per_tool_5m gauge

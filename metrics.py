@@ -335,6 +335,8 @@ class LibreChatMetricsCollector(Collector):
             yield from self.collect_tool_calls_per_endpoint()
             yield from self.collect_tool_call_errors_total()
             yield from self.collect_tool_call_errors_per_tool()
+            yield from self.collect_tool_call_unknown_tools_total()
+            yield from self.collect_tool_call_unknown_tools_per_model()
             yield from self.collect_tool_success_rate_per_tool()
             yield from self.collect_messages_with_tools()
             yield from self.collect_mcp_tool_calls_per_server()
@@ -342,6 +344,7 @@ class LibreChatMetricsCollector(Collector):
                 yield from self.collect_tool_calls_5m()
                 yield from self.collect_tool_calls_per_tool_5m()
                 yield from self.collect_tool_call_errors_5m()
+                yield from self.collect_tool_call_unknown_tools_5m()
                 yield from self.collect_tool_call_empty_outputs_per_tool_5m()
             if self.enable_user_metrics:
                 yield from self.collect_active_tool_users()
@@ -1458,9 +1461,13 @@ class LibreChatMetricsCollector(Collector):
                 'per_endpoint': {},
                 'errors_per_tool': {},
                 'total_errors': 0,
+                'unknown_per_tool': {},
+                'unknown_per_model': {},
+                'total_unknown': 0,
                 'calls_5m': 0,
                 'per_tool_5m': {},
                 'errors_5m': 0,
+                'unknown_5m': 0,
                 'empty_outputs_per_tool_5m': {},
                 'messages_with_tools': 0,
                 'active_tool_users': 0
@@ -1542,19 +1549,33 @@ class LibreChatMetricsCollector(Collector):
             # user message. ... Please fix your mistakes." The tool did not fail,
             # so it is not counted.
             interrupted_regex = r"^error:\s*interrupted by a user message"
+            # A call to a tool the model was not given (an invented name such as
+            # "bash", or a tool not enabled in that chat) is the model's mistake,
+            # not a failing tool. LibreChat reports it as "Error: Tool bash not
+            # found", its agents package as 'Tool "bash" not found.' or
+            # "Tool 'bash' not found. Available tools: ...". These are counted
+            # as unknown tools instead of errors.
+            unknown_tool_regex = r"^error:\s*tool\s+[\"']?[^\s\"']+[\"']?\s+not found"
 
-            def error_match(field):
-                text = {
+            def as_text(field):
+                return {
                     "$cond": [
                         {"$eq": [{"$type": field}, "string"]},
                         field,
                         ""
                     ]
                 }
+
+            def unknown_tool_match(field):
+                return {"$regexMatch": {"input": as_text(field), "regex": unknown_tool_regex, "options": "i"}}
+
+            def error_match(field):
+                text = as_text(field)
                 return {
                     "$and": [
                         {"$regexMatch": {"input": text, "regex": error_regex, "options": "i"}},
-                        {"$not": [{"$regexMatch": {"input": text, "regex": interrupted_regex, "options": "i"}}]}
+                        {"$not": [{"$regexMatch": {"input": text, "regex": interrupted_regex, "options": "i"}}]},
+                        {"$not": [unknown_tool_match(field)]}
                     ]
                 }
 
@@ -1562,6 +1583,7 @@ class LibreChatMetricsCollector(Collector):
                 {"$match": has_tool_call},
                 {
                     "$project": {
+                        "model": 1,
                         "_tc_err": {
                             "$filter": {
                                 "input": {"$ifNull": ["$content", []]},
@@ -1569,7 +1591,10 @@ class LibreChatMetricsCollector(Collector):
                                 "cond": {
                                     "$and": [
                                         {"$eq": ["$$c.type", "tool_call"]},
-                                        error_match("$$c.tool_call.output")
+                                        {"$or": [
+                                            error_match("$$c.tool_call.output"),
+                                            unknown_tool_match("$$c.tool_call.output")
+                                        ]}
                                     ]
                                 }
                             }
@@ -1580,16 +1605,28 @@ class LibreChatMetricsCollector(Collector):
                 {"$unwind": "$_tc_err"},
                 {
                     "$group": {
-                        "_id": {"$ifNull": ["$_tc_err.tool_call.name", "unknown"]},
-                        "error_count": {"$sum": 1}
+                        "_id": {
+                            "tool": {"$ifNull": ["$_tc_err.tool_call.name", "unknown"]},
+                            "model": {"$ifNull": ["$model", "unknown"]},
+                        },
+                        "error_count": {"$sum": {"$cond": [error_match("$_tc_err.tool_call.output"), 1, 0]}},
+                        "unknown_count": {"$sum": {"$cond": [unknown_tool_match("$_tc_err.tool_call.output"), 1, 0]}}
                     }
                 }
             ]
             for item in self.messages_collection.aggregate(errors_pipeline):
-                tool = item["_id"] or "unknown"
+                tool = item["_id"].get("tool") or "unknown"
+                model = item["_id"].get("model") or "unknown"
                 err_cnt = item["error_count"]
-                cache["errors_per_tool"][tool] = err_cnt
-                cache["total_errors"] += err_cnt
+                unknown_cnt = item["unknown_count"]
+                if err_cnt:
+                    cache["errors_per_tool"][tool] = cache["errors_per_tool"].get(tool, 0) + err_cnt
+                    cache["total_errors"] += err_cnt
+                if unknown_cnt:
+                    cache["unknown_per_tool"][tool] = cache["unknown_per_tool"].get(tool, 0) + unknown_cnt
+                    per_model = cache["unknown_per_model"]
+                    per_model[(model, tool)] = per_model.get((model, tool), 0) + unknown_cnt
+                    cache["total_unknown"] += unknown_cnt
 
             # ── Query C (5-minute): total calls + per-tool + errors + empty outputs
             # Time filter comes first so DocumentDB uses the updatedAt index
@@ -1627,6 +1664,9 @@ class LibreChatMetricsCollector(Collector):
                                 ]
                             }
                         },
+                        "unknown_count": {
+                            "$sum": {"$cond": [unknown_tool_match("$_tc.tool_call.output"), 1, 0]}
+                        },
                         "empty_count": {
                             "$sum": {"$cond": [{"$eq": ["$_tc.tool_call.output", ""]}, 1, 0]}
                         }
@@ -1638,6 +1678,7 @@ class LibreChatMetricsCollector(Collector):
                 cache["calls_5m"] += item["count"]
                 cache["per_tool_5m"][tool] = item["count"]
                 cache["errors_5m"] += item.get("error_count", 0)
+                cache["unknown_5m"] += item.get("unknown_count", 0)
                 cache["empty_outputs_per_tool_5m"][tool] = item.get("empty_count", 0)
 
             # ── Query D: messages with tool calls + active tool users (5m)
@@ -1666,9 +1707,13 @@ class LibreChatMetricsCollector(Collector):
                 'per_endpoint': {},
                 'errors_per_tool': {},
                 'total_errors': 0,
+                'unknown_per_tool': {},
+                'unknown_per_model': {},
+                'total_unknown': 0,
                 'calls_5m': 0,
                 'per_tool_5m': {},
                 'errors_5m': 0,
+                'unknown_5m': 0,
                 'empty_outputs_per_tool_5m': {},
                 'messages_with_tools': 0,
                 'active_tool_users': 0
@@ -1814,6 +1859,53 @@ class LibreChatMetricsCollector(Collector):
         except Exception as e:
             logger.exception("Error collecting tool call errors per tool: %s", e)
 
+    def collect_tool_call_unknown_tools_total(self):
+        """
+        Collect the number of calls to a tool the model was not given, such as
+        an invented name. These are not counted as tool call errors.
+        Uses cached data from _fetch_all_tool_metrics
+        """
+        try:
+            if self._tool_cache is None:
+                self._fetch_all_tool_metrics()
+
+            total_unknown = self._tool_cache['total_unknown']
+            logger.debug("Total calls to unknown tools: %s", total_unknown)
+
+            yield CounterMetricFamily(
+                "librechat_tool_call_unknown_tools_total",
+                "Number of calls to a tool the model was not given",
+                value=total_unknown,
+            )
+        except Exception as e:
+            logger.exception("Error collecting total calls to unknown tools: %s", e)
+
+    def collect_tool_call_unknown_tools_per_model(self):
+        """
+        Collect the number of calls to a tool the model was not given, per model
+        (the agent id for agents) and the tool name the model asked for.
+        Uses cached data from _fetch_all_tool_metrics
+        """
+        try:
+            if self._tool_cache is None:
+                self._fetch_all_tool_metrics()
+
+            data = self._tool_cache['unknown_per_model']
+
+            metric = CounterMetricFamily(
+                "librechat_tool_call_unknown_tools_per_model",
+                "Number of calls to a tool the model was not given, per model and tool name",
+                labels=["model", "tool_name"],
+            )
+
+            for (model, tool), count in data.items():
+                metric.add_metric([model, tool], count)
+                logger.debug("Calls to unknown tool %s by %s: %s", tool, model, count)
+
+            yield metric
+        except Exception as e:
+            logger.exception("Error collecting calls to unknown tools per model: %s", e)
+
     def collect_mcp_tool_calls_per_server(self):
         """
         Collect tool calls and failed tool calls per MCP server.
@@ -1863,20 +1955,26 @@ class LibreChatMetricsCollector(Collector):
 
             total_per_tool = self._tool_cache['per_tool']
             errors_per_tool = self._tool_cache['errors_per_tool']
+            unknown_per_tool = self._tool_cache['unknown_per_tool']
 
             metric = GaugeMetricFamily(
                 "librechat_tool_success_rate_per_tool",
-                "Success rate percentage per tool (0-100)",
+                "Success rate percentage per tool (0-100), over the calls where the model had the tool",
                 labels=["tool_name"],
             )
 
+            # Calls to a tool the model was not given never ran, so they are
+            # left out. A name that only ever came up that way gets no rate.
             for tool, total_calls in total_per_tool.items():
+                ran = total_calls - unknown_per_tool.get(tool, 0)
+                if ran <= 0:
+                    continue
                 errors = errors_per_tool.get(tool, 0)
-                success_rate = ((total_calls - errors) / total_calls * 100) if total_calls > 0 else 100
+                success_rate = (ran - errors) / ran * 100
                 metric.add_metric([tool], success_rate)
                 logger.debug(
                     "Success rate for %s: %.2f%% (%d/%d)",
-                    tool, success_rate, total_calls - errors, total_calls
+                    tool, success_rate, ran - errors, ran
                 )
 
             yield metric
@@ -1947,6 +2045,27 @@ class LibreChatMetricsCollector(Collector):
             )
         except Exception as e:
             logger.exception("Error collecting tool call errors in last 5 minutes: %s", e)
+
+    def collect_tool_call_unknown_tools_5m(self):
+        """
+        Collect the number of calls to a tool the model was not given in the
+        last 5 minutes.
+        Uses cached data from _fetch_all_tool_metrics
+        """
+        try:
+            if self._tool_cache is None:
+                self._fetch_all_tool_metrics()
+
+            unknown_5m = self._tool_cache['unknown_5m']
+            logger.debug("Calls to unknown tools in last 5 minutes: %s", unknown_5m)
+
+            yield GaugeMetricFamily(
+                "librechat_tool_call_unknown_tools_5m",
+                "Number of calls to a tool the model was not given in the last 5 minutes",
+                value=unknown_5m,
+            )
+        except Exception as e:
+            logger.exception("Error collecting calls to unknown tools in last 5 minutes: %s", e)
 
     def collect_tool_call_empty_outputs_per_tool_5m(self):
         """

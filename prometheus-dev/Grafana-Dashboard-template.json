@@ -622,6 +622,25 @@
       "targets": [
         { "expr": "sum(sum_over_time(librechat_tool_call_empty_outputs_per_tool_5m{tool_name=\"web_search\"}[1h])) / sum(sum_over_time(librechat_tool_calls_per_tool_5m{tool_name=\"web_search\"}[1h]))", "legendFormat": "empty web searches", "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" } }
       ]
+    },
+    {
+      "type": "bargauge",
+      "title": "Calls to Unknown Tools per Model",
+      "description": "Calls to a tool the model was not given, by model (the agent id for agents) and the name it asked for, since the database began. Usually an invented name such as bash, or a tool not enabled in that chat. These are mistakes of the model, so they are not counted as tool errors.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 68 },
+      "id": 31,
+      "options": { "orientation": "horizontal", "displayMode": "gradient", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "showUnfilled": true },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "short",
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "orange" }] }
+        }
+      },
+      "targets": [
+        { "expr": "topk(15, librechat_tool_call_unknown_tools_per_model_total)", "legendFormat": "{{model}}: {{tool_name}}", "refId": "A", "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" } }
+      ]
     }
   ],
   "refresh": "30s",
